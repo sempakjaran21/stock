@@ -45,15 +45,44 @@ class TradingBot:
     #  DATA LAYER                                                          #
     # ------------------------------------------------------------------ #
 
-    def fetch_stock_data(self, ticker, period="60d", interval="15m"):
-        """Fetch stock data with simple in-memory caching."""
+    def fetch_stock_data(self, ticker, period="60d", interval="15m", max_retries=3):
+        """Fetch stock data with retry logic and fallback."""
         key = (ticker, period, interval)
         if key in self._cached_data:
-            return self._cached_data[key]
-        stock = yf.Ticker(ticker)
-        data = stock.history(period=period, interval=interval)
-        self._cached_data[key] = data
-        return data
+            cached_df = self._cached_data[key]
+            if not cached_df.empty:
+                return cached_df
+
+        self.logger.info(f"Fetching data for {ticker} (p:{period}, i:{interval})...")
+        
+        last_err = "Unknown error"
+        for attempt in range(max_retries):
+            try:
+                stock = yf.Ticker(ticker)
+                data = stock.history(period=period, interval=interval)
+                
+                if not data.empty:
+                    self._cached_data[key] = data
+                    return data
+                
+                # If empty, maybe try a longer period if it was short
+                if attempt == 0 and period in ["5d", "14d"]:
+                    self.logger.warning(f"Empty data for {ticker} with {period}, retrying with 60d...")
+                    data = stock.history(period="60d", interval=interval)
+                    if not data.empty:
+                        self._cached_data[key] = data
+                        return data
+                
+                last_err = "Empty DataFrame returned"
+                self.logger.warning(f"Attempt {attempt+1} failed for {ticker}: {last_err}")
+                time.sleep(1) # Small delay
+            except Exception as e:
+                last_err = str(e)
+                self.logger.error(f"Attempt {attempt+1} exception for {ticker}: {last_err}")
+                time.sleep(1)
+
+        self.logger.error(f"Failed to fetch data for {ticker} after {max_retries} attempts.")
+        return pd.DataFrame() # Return empty DF
 
     # ------------------------------------------------------------------ #
     #  FEATURE ENGINEERING                                                 #
@@ -366,7 +395,7 @@ class TradingBot:
 
     def _get_quant_probability(self, data):
         close = data["Close"]
-        if len(close) < 60: return {"error": "No data"}
+        if len(close) < 60: return {"error": f"Insufficient data points ({len(close)}/60)"}
         hurst = self._calculate_hurst(close.tail(50))
         regime = "trending" if hurst > 0.55 else ("mean-reverting" if hurst < 0.45 else "random")
         ret_1 = close.pct_change(1)
@@ -448,7 +477,7 @@ class TradingBot:
             period = "14d" if interval in ["1m", "2m", "5m"] else "60d"
             
         data = self.fetch_stock_data(ticker, period=period, interval=interval)
-        if data.empty: return {"error": "No data"}
+        if data.empty: return {"error": f"No data available for {ticker}. Please try again later or check the ticker code."}
         
         # Caching check for accuracy report
         acc_key = (ticker, interval)
@@ -465,6 +494,7 @@ class TradingBot:
         
         ml, qt = self._get_ml_probability(data, ticker, interval, fast_mode=fast_mode), self._get_quant_probability(data)
         if "error" in ml: return ml
+        if "error" in qt: return qt
         
         p_up = 0.6 * ml["prob_up"] + 0.4 * qt["prob_up"]
         conf = ml["confidence"]
